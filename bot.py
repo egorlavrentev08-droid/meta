@@ -125,6 +125,54 @@ def basic_info(name: str, raw: bytes, mime: str | None, lines: list[str]):
     lines.append(f"🔐 SHA256: {hashlib.sha256(raw).hexdigest()}")
 
 
+# ---------- Разбивка длинного текста на сообщения ----------
+def split_message(text: str, limit: int = 3900) -> list[str]:
+    """
+    Режет текст на куски <= limit символов.
+    Старается резать по переводам строк, чтобы не рвать блоки.
+    """
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = 0
+
+    for line in text.split("\n"):
+        # Строка сама длиннее лимита — режем принудительно
+        if len(line) > limit:
+            if current_lines:
+                chunks.append("\n".join(current_lines))
+                current_lines, current_len = [], 0
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+            continue
+
+        add_len = len(line) + (1 if current_lines else 0)
+        if current_len + add_len > limit:
+            chunks.append("\n".join(current_lines))
+            current_lines, current_len = [line], len(line)
+        else:
+            current_lines.append(line)
+            current_len += add_len
+
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks
+
+
+async def send_long_text(msg, text: str):
+    """Отправляет текст одним или несколькими сообщениями (всегда текстом)."""
+    parts = split_message(text, limit=3900)
+    total = len(parts)
+    for idx, part in enumerate(parts, 1):
+        if total > 1:
+            header = f"<i>Часть {idx}/{total}</i>\n\n"
+        else:
+            header = ""
+        await msg.reply_text(header + part, parse_mode="HTML")
+
+
 # ---------- EXIF helpers ----------
 def _clean(v) -> str | None:
     if v is None:
@@ -191,7 +239,6 @@ def _format_exif_datetime(v) -> str | None:
 
 
 def extract_datetime(exif) -> str | None:
-    """Дата + миллисекунды + TZ из OffsetTimeOriginal."""
     if not exif:
         return None
     try:
@@ -199,14 +246,11 @@ def extract_datetime(exif) -> str | None:
     except Exception:
         sub = {}
 
-    dt = None
-    ms = None
-    tz = None
-
+    dt = ms = tz = None
     for tag, mtag, ttag in [
-        (0x9003, 0x9291, 0x9011),  # DateTimeOriginal
-        (0x9004, 0x9292, 0x9012),  # DateTimeDigitized
-        (0x0132, 0x9290, 0x9010),  # DateTime
+        (0x9003, 0x9291, 0x9011),
+        (0x9004, 0x9292, 0x9012),
+        (0x0132, 0x9290, 0x9010),
     ]:
         raw_val = sub.get(tag) or exif.get(tag)
         if raw_val:
@@ -320,7 +364,6 @@ def _fmt_orientation(v) -> str | None:
 
 # ---------- Геолокация ----------
 def _to_float_deg(coord) -> float | None:
-    """EXIF-координата (tuple/IFDRational) -> десятичные градусы."""
     try:
         if hasattr(coord, "__len__"):
             d = float(coord[0])
@@ -338,11 +381,6 @@ def _ref_letter(ref) -> str:
 
 
 def extract_gps(exif) -> dict | None:
-    """
-    Возвращает dict:
-      lat, lon, alt, ts, direction, refs, dms
-    или None, если GPS-тегов нет.
-    """
     if not exif:
         return None
     try:
@@ -354,9 +392,8 @@ def extract_gps(exif) -> dict | None:
 
     lat = _to_float_deg(gps.get(2))
     lon = _to_float_deg(gps.get(4))
-    lat_ref = _ref_letter(gps.get(1))   # N/S
-    lon_ref = _ref_letter(gps.get(3))   # E/W
-
+    lat_ref = _ref_letter(gps.get(1))
+    lon_ref = _ref_letter(gps.get(3))
     if lat is None or lon is None:
         return None
 
@@ -366,9 +403,8 @@ def extract_gps(exif) -> dict | None:
         lon = -lon
 
     alt = _fmt_fraction(gps.get(6))
-    alt_ref = gps.get(5)
     try:
-        alt_ref = int(alt_ref)
+        alt_ref = int(gps.get(5))
     except Exception:
         alt_ref = 0
     if alt is not None and alt_ref == 1:
@@ -382,17 +418,12 @@ def extract_gps(exif) -> dict | None:
         "lon_ref": lon_ref,
         "dms_lat": gps.get(2),
         "dms_lon": gps.get(4),
-        "ts": _clean(gps.get(7)) or _clean(gps.get(29)),  # GPSDateStamp или DateTimeOriginal
-        "direction": _fmt_fraction(gps.get(17)),  # GPSImgDirection
+        "ts": _clean(gps.get(29)) or _clean(gps.get(7)),
+        "direction": _fmt_fraction(gps.get(17)),
     }
 
 
 def reverse_geocode(lat: float, lon: float) -> str | None:
-    """
-    Приблизительный адрес через Nominatim (OpenStreetMap).
-    Бесплатно, без ключа, но лимит ~1 запрос/сек.
-    Возвращает строку или None.
-    """
     try:
         url = (
             "https://nominatim.openstreetmap.org/reverse?"
@@ -411,8 +442,7 @@ def reverse_geocode(lat: float, lon: float) -> str | None:
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore"))
-        addr = data.get("display_name")
-        return _clean(addr)
+        return _clean(data.get("display_name"))
     except Exception:
         return None
 
@@ -424,7 +454,6 @@ def format_gps(gps: dict, with_address: bool = True) -> list[str]:
     out.append(f"Широта: {lat:.6f}°")
     out.append(f"Долгота: {lon:.6f}°")
 
-    # DMS (градусы/минуты/секунды) — как в EXIF
     def _dms(triple) -> str | None:
         try:
             d, m, s = float(triple[0]), float(triple[1]), float(triple[2])
@@ -444,13 +473,8 @@ def format_gps(gps: dict, with_address: bool = True) -> list[str]:
     if gps.get("ts"):
         out.append(f"GPS-дата: {gps['ts']}")
 
-    # Ссылки
-    out.append(
-        f"🗺 Google Maps: https://www.google.com/maps?q={lat:.6f},{lon:.6f}"
-    )
-    out.append(
-        f"🗺 Яндекс.Карты: https://yandex.ru/maps/?pt={lon:.6f},{lat:.6f}&z=16"
-    )
+    out.append(f"🗺 Google Maps: https://www.google.com/maps?q={lat:.6f},{lon:.6f}")
+    out.append(f"🗺 Яндекс.Карты: https://yandex.ru/maps/?pt={lon:.6f},{lat:.6f}&z=16")
     out.append(
         f"🗺 OpenStreetMap: https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=16/{lat:.6f}/{lon:.6f}"
     )
@@ -476,7 +500,6 @@ def parse_image(raw: bytes, lines: list[str], with_address: bool = True):
         exif = img.getexif()
         src = extract_image_source(exif)
 
-        # 📱 Устройство
         if src["device"]:
             lines.append("")
             lines.append("📱 <b>Устройство</b>")
@@ -484,13 +507,11 @@ def parse_image(raw: bytes, lines: list[str], with_address: bool = True):
             if src["lens"]:
                 lines.append(f"Объектив: {src['lens']}")
 
-        # 📅 Дата съёмки
         if src["datetime"]:
             lines.append("")
             lines.append("📅 <b>Дата съёмки</b>")
             lines.append(f"Время: {src['datetime']}")
 
-        # 📸 Параметры съёмки
         if exif:
             try:
                 sub = exif.get_ifd(0x8769)
@@ -530,7 +551,6 @@ def parse_image(raw: bytes, lines: list[str], with_address: bool = True):
                 lines.append("📸 <b>Параметры съёмки</b>")
                 lines.extend(f"• {p}" for p in params)
 
-        # 📍 Геолокация
         gps = extract_gps(exif)
         if gps:
             lines.append("")
@@ -538,7 +558,6 @@ def parse_image(raw: bytes, lines: list[str], with_address: bool = True):
             for line in format_gps(gps, with_address=with_address):
                 lines.append(line)
 
-        # 🔍 Полный EXIF
         if exif:
             lines.append("")
             lines.append("🔍 <b>EXIF (Pillow)</b>")
@@ -631,9 +650,7 @@ def parse_xlsx(raw: bytes, lines: list[str]):
         p = wb.properties
         lines.append("")
         lines.append("📊 <b>XLSX</b>")
-        lines.append(
-            f"Листов: {len(wb.sheetnames)} ({', '.join(wb.sheetnames[:10])})"
-        )
+        lines.append(f"Листов: {len(wb.sheetnames)} ({', '.join(wb.sheetnames[:10])})")
         for attr in [
             "creator", "title", "subject", "description", "keywords",
             "category", "created", "modified", "lastModifiedBy",
@@ -817,18 +834,8 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if kind in {"unknown", "video", "audio"}:
         parse_generic_hachoir(raw, name, lines)
 
-    text = "\n".join(lines)
-
-    if len(text) <= 4000:
-        await msg.reply_text(text, parse_mode="HTML")
-    else:
-        await msg.reply_text(
-            f"📄 Метаданных много ({len(text)} символов) — отправляю файлом.\n"
-            f"Тип: {kind}, размер: {human_size(len(raw))}"
-        )
-        buf = io.BytesIO(text.encode("utf-8"))
-        buf.name = f"metadata_{os.path.splitext(name)[0]}.txt"
-        await msg.reply_document(document=buf, caption="Полные метаданные")
+    # ВСЕГДА текстом — при необходимости несколькими сообщениями
+    await send_long_text(msg, "\n".join(lines))
 
 
 def main():
