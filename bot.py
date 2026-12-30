@@ -4,6 +4,9 @@ import logging
 import zipfile
 import tarfile
 import hashlib
+import json
+import urllib.request
+import urllib.parse
 
 import exifread
 from PIL import Image, ExifTags
@@ -130,8 +133,18 @@ def _clean(v) -> str | None:
     return s or None
 
 
+def _fmt_fraction(v) -> float | None:
+    try:
+        s = str(v).strip()
+        if "/" in s:
+            a, b = s.split("/", 1)
+            return float(a) / float(b)
+        return float(s)
+    except Exception:
+        return None
+
+
 def extract_device(exif) -> str | None:
-    """Make + Model, без дублирования."""
     if not exif:
         return None
     make = _clean(exif.get(0x010F))
@@ -152,12 +165,20 @@ def extract_device(exif) -> str | None:
     return model or make
 
 
+def extract_lens(exif) -> str | None:
+    if not exif:
+        return None
+    try:
+        sub = exif.get_ifd(0x8769)
+        lens = _clean(sub.get(0xA434))
+        if lens:
+            return lens
+    except Exception:
+        pass
+    return _clean(exif.get(0xA434))
+
+
 def _format_exif_datetime(v) -> str | None:
-    """
-    EXIF-дата обычно вида '2024:06:15 14:23:11'.
-    Возвращаем '2024-06-15 14:23:11' (ISO-подобно), если удалось,
-    иначе строку как есть.
-    """
     s = _clean(v)
     if not s:
         return None
@@ -170,43 +191,38 @@ def _format_exif_datetime(v) -> str | None:
 
 
 def extract_datetime(exif) -> str | None:
-    """Дата и время съёмки: DateTimeOriginal → DateTimeDigitized → DateTime."""
-    if not exif:
-        return None
-
-    # 0x9003 DateTimeOriginal (в ExifIFD), 0x9004 DateTimeDigitized,
-    # 0x0132 DateTime (в IFD0)
-    candidates = []
-
-    try:
-        sub = exif.get_ifd(0x8769)
-        candidates.append(sub.get(0x9003))  # DateTimeOriginal
-        candidates.append(sub.get(0x9004))  # DateTimeDigitized
-    except Exception:
-        pass
-
-    candidates.append(exif.get(0x9003))
-    candidates.append(exif.get(0x9004))
-    candidates.append(exif.get(0x0132))  # DateTime
-
-    for c in candidates:
-        dt = _format_exif_datetime(c)
-        if dt:
-            return dt
-    return None
-
-
-def extract_lens(exif) -> str | None:
+    """Дата + миллисекунды + TZ из OffsetTimeOriginal."""
     if not exif:
         return None
     try:
         sub = exif.get_ifd(0x8769)
-        lens = _clean(sub.get(0xA434))  # LensModel
-        if lens:
-            return lens
     except Exception:
-        pass
-    return _clean(exif.get(0xA434))
+        sub = {}
+
+    dt = None
+    ms = None
+    tz = None
+
+    for tag, mtag, ttag in [
+        (0x9003, 0x9291, 0x9011),  # DateTimeOriginal
+        (0x9004, 0x9292, 0x9012),  # DateTimeDigitized
+        (0x0132, 0x9290, 0x9010),  # DateTime
+    ]:
+        raw_val = sub.get(tag) or exif.get(tag)
+        if raw_val:
+            dt = _format_exif_datetime(raw_val)
+            ms = _clean(sub.get(mtag) or exif.get(mtag))
+            tz = _clean(sub.get(ttag) or exif.get(ttag))
+            if dt:
+                break
+
+    if not dt:
+        return None
+    if ms:
+        dt += f".{ms.ljust(3, '0')[:3]}"
+    if tz:
+        dt += f" ({tz})"
+    return dt
 
 
 def extract_image_source(exif) -> dict:
@@ -217,8 +233,237 @@ def extract_image_source(exif) -> dict:
     }
 
 
+# ---------- Человекочитаемые форматы ----------
+def _fmt_exposure(v) -> str | None:
+    f = _fmt_fraction(v)
+    if f is None or f <= 0:
+        return None
+    if f >= 1:
+        return f"{f:.1f} с"
+    return f"1/{round(1 / f)} с"
+
+
+def _fmt_fnumber(v) -> str | None:
+    f = _fmt_fraction(v)
+    return f"f/{f:.1f}" if f else None
+
+
+def _fmt_focal(v) -> str | None:
+    f = _fmt_fraction(v)
+    return f"{f:.2f} мм" if f else None
+
+
+def _fmt_iso(v) -> str | None:
+    try:
+        return str(int(float(v)))
+    except Exception:
+        return _clean(v)
+
+
+def _fmt_flash(v) -> str | None:
+    try:
+        n = int(v)
+    except Exception:
+        return _clean(v)
+    if n == 0:
+        return "не сработала"
+    if n == 16:
+        return "не сработала (принудительно)"
+    if n & 1:
+        return "сработала"
+    return f"код {n}"
+
+
+def _fmt_wb(v) -> str | None:
+    try:
+        n = int(v)
+    except Exception:
+        return _clean(v)
+    return {0: "авто", 1: "ручной"}.get(n, str(n))
+
+
+def _fmt_exposure_prog(v) -> str | None:
+    try:
+        n = int(v)
+    except Exception:
+        return _clean(v)
+    return {
+        0: "не задано", 1: "ручной", 2: "программный",
+        3: "диафрагма", 4: "выдержка", 5: "творческий",
+        6: "спортивный", 7: "портрет", 8: "пейзаж",
+    }.get(n, str(n))
+
+
+def _fmt_metering(v) -> str | None:
+    try:
+        n = int(v)
+    except Exception:
+        return _clean(v)
+    return {
+        0: "неизвестно", 1: "средневзвешенный", 2: "центр", 3: "точечный",
+        4: "мультиточечный", 5: "матричный", 6: "частичный",
+    }.get(n, str(n))
+
+
+def _fmt_orientation(v) -> str | None:
+    try:
+        n = int(v)
+    except Exception:
+        return _clean(v)
+    return {
+        0: "не задано", 1: "нормально", 2: "отражено по горизонтали",
+        3: "поворот 180°", 4: "отражено по вертикали",
+        5: "поворот 90° + отражение", 6: "поворот 90°",
+        7: "поворот 270° + отражение", 8: "поворот 270°",
+    }.get(n, str(n))
+
+
+# ---------- Геолокация ----------
+def _to_float_deg(coord) -> float | None:
+    """EXIF-координата (tuple/IFDRational) -> десятичные градусы."""
+    try:
+        if hasattr(coord, "__len__"):
+            d = float(coord[0])
+            m = float(coord[1])
+            s = float(coord[2]) if len(coord) > 2 else 0.0
+            return d + m / 60.0 + s / 3600.0
+        return float(coord)
+    except Exception:
+        return None
+
+
+def _ref_letter(ref) -> str:
+    s = _clean(ref) or ""
+    return s.upper()[:1] if s else ""
+
+
+def extract_gps(exif) -> dict | None:
+    """
+    Возвращает dict:
+      lat, lon, alt, ts, direction, refs, dms
+    или None, если GPS-тегов нет.
+    """
+    if not exif:
+        return None
+    try:
+        gps = exif.get_ifd(0x8825)
+    except Exception:
+        gps = None
+    if not gps:
+        return None
+
+    lat = _to_float_deg(gps.get(2))
+    lon = _to_float_deg(gps.get(4))
+    lat_ref = _ref_letter(gps.get(1))   # N/S
+    lon_ref = _ref_letter(gps.get(3))   # E/W
+
+    if lat is None or lon is None:
+        return None
+
+    if lat_ref == "S":
+        lat = -lat
+    if lon_ref == "W":
+        lon = -lon
+
+    alt = _fmt_fraction(gps.get(6))
+    alt_ref = gps.get(5)
+    try:
+        alt_ref = int(alt_ref)
+    except Exception:
+        alt_ref = 0
+    if alt is not None and alt_ref == 1:
+        alt = -alt
+
+    return {
+        "lat": lat,
+        "lon": lon,
+        "alt": alt,
+        "lat_ref": lat_ref,
+        "lon_ref": lon_ref,
+        "dms_lat": gps.get(2),
+        "dms_lon": gps.get(4),
+        "ts": _clean(gps.get(7)) or _clean(gps.get(29)),  # GPSDateStamp или DateTimeOriginal
+        "direction": _fmt_fraction(gps.get(17)),  # GPSImgDirection
+    }
+
+
+def reverse_geocode(lat: float, lon: float) -> str | None:
+    """
+    Приблизительный адрес через Nominatim (OpenStreetMap).
+    Бесплатно, без ключа, но лимит ~1 запрос/сек.
+    Возвращает строку или None.
+    """
+    try:
+        url = (
+            "https://nominatim.openstreetmap.org/reverse?"
+            + urllib.parse.urlencode(
+                {
+                    "format": "jsonv2",
+                    "lat": f"{lat:.6f}",
+                    "lon": f"{lon:.6f}",
+                    "accept-language": "ru",
+                    "zoom": 16,
+                }
+            )
+        )
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "tg-metadata-bot/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        addr = data.get("display_name")
+        return _clean(addr)
+    except Exception:
+        return None
+
+
+def format_gps(gps: dict, with_address: bool = True) -> list[str]:
+    out: list[str] = []
+    lat, lon = gps["lat"], gps["lon"]
+
+    out.append(f"Широта: {lat:.6f}°")
+    out.append(f"Долгота: {lon:.6f}°")
+
+    # DMS (градусы/минуты/секунды) — как в EXIF
+    def _dms(triple) -> str | None:
+        try:
+            d, m, s = float(triple[0]), float(triple[1]), float(triple[2])
+            return f"{int(d)}°{int(m)}′{s:.1f}″"
+        except Exception:
+            return None
+
+    dms_lat = _dms(gps.get("dms_lat"))
+    dms_lon = _dms(gps.get("dms_lon"))
+    if dms_lat and dms_lon:
+        out.append(f"DMS: {dms_lat} {gps['lat_ref']}, {dms_lon} {gps['lon_ref']}")
+
+    if gps.get("alt") is not None:
+        out.append(f"Высота: {gps['alt']:.1f} м")
+    if gps.get("direction") is not None:
+        out.append(f"Направление: {gps['direction']:.1f}°")
+    if gps.get("ts"):
+        out.append(f"GPS-дата: {gps['ts']}")
+
+    # Ссылки
+    out.append(
+        f"🗺 Google Maps: https://www.google.com/maps?q={lat:.6f},{lon:.6f}"
+    )
+    out.append(
+        f"🗺 Яндекс.Карты: https://yandex.ru/maps/?pt={lon:.6f},{lat:.6f}&z=16"
+    )
+    out.append(
+        f"🗺 OpenStreetMap: https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=16/{lat:.6f}/{lon:.6f}"
+    )
+
+    if with_address:
+        addr = reverse_geocode(lat, lon)
+        if addr:
+            out.append(f"🏠 Адрес (≈): {truncate(addr, 300)}")
+    return out
+
+
 # ---------- Парсеры ----------
-def parse_image(raw: bytes, lines: list[str]):
+def parse_image(raw: bytes, lines: list[str], with_address: bool = True):
     try:
         img = Image.open(io.BytesIO(raw))
         lines.append("")
@@ -229,9 +474,9 @@ def parse_image(raw: bytes, lines: list[str]):
         lines.append(f"Кадров: {getattr(img, 'n_frames', 1)}")
 
         exif = img.getexif()
+        src = extract_image_source(exif)
 
         # 📱 Устройство
-        src = extract_image_source(exif)
         if src["device"]:
             lines.append("")
             lines.append("📱 <b>Устройство</b>")
@@ -244,6 +489,54 @@ def parse_image(raw: bytes, lines: list[str]):
             lines.append("")
             lines.append("📅 <b>Дата съёмки</b>")
             lines.append(f"Время: {src['datetime']}")
+
+        # 📸 Параметры съёмки
+        if exif:
+            try:
+                sub = exif.get_ifd(0x8769)
+            except Exception:
+                sub = {}
+
+            def g(tag_id):
+                return sub.get(tag_id) or exif.get(tag_id)
+
+            params = []
+            exposure = _fmt_exposure(g(0x829A))
+            fnumber = _fmt_fnumber(g(0x829D))
+            iso = _fmt_iso(g(0x8827))
+            focal = _fmt_focal(g(0x920A))
+            focal35 = g(0xA405)
+            flash = _fmt_flash(g(0x9209))
+            wb = _fmt_wb(g(0xA403))
+            prog = _fmt_exposure_prog(g(0x8822))
+            metering = _fmt_metering(g(0x9207))
+            orientation = _fmt_orientation(exif.get(0x0112))
+
+            if exposure:  params.append(f"Выдержка: {exposure}")
+            if fnumber:   params.append(f"Диафрагма: {fnumber}")
+            if iso:       params.append(f"ISO: {iso}")
+            if focal and focal35:
+                params.append(f"Фокусное: {focal} ({focal35} мм в 35-мм экв.)")
+            elif focal:
+                params.append(f"Фокусное: {focal}")
+            if flash:     params.append(f"Вспышка: {flash}")
+            if wb:        params.append(f"Баланс белого: {wb}")
+            if prog:      params.append(f"Программа: {prog}")
+            if metering:  params.append(f"Замер: {metering}")
+            if orientation: params.append(f"Ориентация: {orientation}")
+
+            if params:
+                lines.append("")
+                lines.append("📸 <b>Параметры съёмки</b>")
+                lines.extend(f"• {p}" for p in params)
+
+        # 📍 Геолокация
+        gps = extract_gps(exif)
+        if gps:
+            lines.append("")
+            lines.append("📍 <b>Геолокация</b>")
+            for line in format_gps(gps, with_address=with_address):
+                lines.append(line)
 
         # 🔍 Полный EXIF
         if exif:
@@ -262,6 +555,9 @@ def parse_image(raw: bytes, lines: list[str]):
                         lines.append(f"• {tag}: {truncate(value)}")
             except Exception:
                 pass
+        else:
+            lines.append("")
+            lines.append("ℹ️ EXIF-метаданные отсутствуют (фото пересжато или отправлено как картинка).")
     except Exception as e:
         lines.append(f"⚠️ Pillow: {e}")
 
@@ -448,13 +744,15 @@ def parse_generic_hachoir(raw: bytes, name: str, lines: list[str]):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Привет! Пришли <b>любой файл</b> — извлеку метаданные:\n\n"
-        "🖼 Фото: модель устройства, дата съёмки, объектив, EXIF\n"
+        "🖼 Фото: модель, дата съёмки, параметры (ISO/выдержка/диафрагма), "
+        "<b>геолокация с картой и адресом</b>\n"
         "📄 PDF, 📝 DOCX, 📊 XLSX\n"
         "🎵 Аудио, 🎬 Видео\n"
         "🗜 Архивы (ZIP, TAR)\n"
         "❓ Прочее — через hachoir\n\n"
         "Плюс: MIME, размер, MD5/SHA1/SHA256.\n\n"
-        f"⚠️ Лимит скачивания: {human_size(MAX_FILE_SIZE)}.",
+        f"⚠️ Лимит скачивания: {human_size(MAX_FILE_SIZE)}.\n"
+        "💡 EXIF сохраняется только при отправке <b>файлом</b> (📎).",
         parse_mode="HTML",
     )
 
@@ -504,7 +802,7 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     basic_info(name, raw, mime, lines)
 
     if kind == "image":
-        parse_image(raw, lines)
+        parse_image(raw, lines, with_address=True)
     elif kind == "pdf":
         parse_pdf(raw, lines)
     elif kind == "docx":
