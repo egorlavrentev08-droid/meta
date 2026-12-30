@@ -45,7 +45,7 @@ except ImportError:
     PdfReader = None
 
 try:
-    import docx  # python-docx
+    import docx
 except ImportError:
     docx = None
 
@@ -122,6 +122,101 @@ def basic_info(name: str, raw: bytes, mime: str | None, lines: list[str]):
     lines.append(f"🔐 SHA256: {hashlib.sha256(raw).hexdigest()}")
 
 
+# ---------- EXIF helpers ----------
+def _clean(v) -> str | None:
+    if v is None:
+        return None
+    s = str(v).strip().strip("\x00").strip()
+    return s or None
+
+
+def extract_device(exif) -> str | None:
+    """Make + Model, без дублирования."""
+    if not exif:
+        return None
+    make = _clean(exif.get(0x010F))
+    model = _clean(exif.get(0x0110))
+    if not make and not model:
+        try:
+            sub = exif.get_ifd(0x8769)
+            make = make or _clean(sub.get(0x010F))
+            model = model or _clean(sub.get(0x0110))
+        except Exception:
+            pass
+    if not make and not model:
+        return None
+    if make and model:
+        if model.lower().startswith(make.lower()):
+            return model
+        return f"{make} {model}"
+    return model or make
+
+
+def _format_exif_datetime(v) -> str | None:
+    """
+    EXIF-дата обычно вида '2024:06:15 14:23:11'.
+    Возвращаем '2024-06-15 14:23:11' (ISO-подобно), если удалось,
+    иначе строку как есть.
+    """
+    s = _clean(v)
+    if not s:
+        return None
+    try:
+        date_part, time_part = s.split(" ", 1)
+        y, m, d = date_part.split(":")
+        return f"{y}-{m}-{d} {time_part}"
+    except Exception:
+        return s
+
+
+def extract_datetime(exif) -> str | None:
+    """Дата и время съёмки: DateTimeOriginal → DateTimeDigitized → DateTime."""
+    if not exif:
+        return None
+
+    # 0x9003 DateTimeOriginal (в ExifIFD), 0x9004 DateTimeDigitized,
+    # 0x0132 DateTime (в IFD0)
+    candidates = []
+
+    try:
+        sub = exif.get_ifd(0x8769)
+        candidates.append(sub.get(0x9003))  # DateTimeOriginal
+        candidates.append(sub.get(0x9004))  # DateTimeDigitized
+    except Exception:
+        pass
+
+    candidates.append(exif.get(0x9003))
+    candidates.append(exif.get(0x9004))
+    candidates.append(exif.get(0x0132))  # DateTime
+
+    for c in candidates:
+        dt = _format_exif_datetime(c)
+        if dt:
+            return dt
+    return None
+
+
+def extract_lens(exif) -> str | None:
+    if not exif:
+        return None
+    try:
+        sub = exif.get_ifd(0x8769)
+        lens = _clean(sub.get(0xA434))  # LensModel
+        if lens:
+            return lens
+    except Exception:
+        pass
+    return _clean(exif.get(0xA434))
+
+
+def extract_image_source(exif) -> dict:
+    return {
+        "device": extract_device(exif),
+        "datetime": extract_datetime(exif),
+        "lens": extract_lens(exif),
+    }
+
+
 # ---------- Парсеры ----------
 def parse_image(raw: bytes, lines: list[str]):
     try:
@@ -134,6 +229,23 @@ def parse_image(raw: bytes, lines: list[str]):
         lines.append(f"Кадров: {getattr(img, 'n_frames', 1)}")
 
         exif = img.getexif()
+
+        # 📱 Устройство
+        src = extract_image_source(exif)
+        if src["device"]:
+            lines.append("")
+            lines.append("📱 <b>Устройство</b>")
+            lines.append(f"Модель: {src['device']}")
+            if src["lens"]:
+                lines.append(f"Объектив: {src['lens']}")
+
+        # 📅 Дата съёмки
+        if src["datetime"]:
+            lines.append("")
+            lines.append("📅 <b>Дата съёмки</b>")
+            lines.append(f"Время: {src['datetime']}")
+
+        # 🔍 Полный EXIF
         if exif:
             lines.append("")
             lines.append("🔍 <b>EXIF (Pillow)</b>")
@@ -336,11 +448,9 @@ def parse_generic_hachoir(raw: bytes, name: str, lines: list[str]):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Привет! Пришли <b>любой файл</b> — извлеку метаданные:\n\n"
-        "🖼 Фото (EXIF)\n"
-        "📄 PDF\n"
-        "📝 DOCX / 📊 XLSX\n"
-        "🎵 Аудио (ID3, FLAC, …)\n"
-        "🎬 Видео (MP4, MKV, …)\n"
+        "🖼 Фото: модель устройства, дата съёмки, объектив, EXIF\n"
+        "📄 PDF, 📝 DOCX, 📊 XLSX\n"
+        "🎵 Аудио, 🎬 Видео\n"
         "🗜 Архивы (ZIP, TAR)\n"
         "❓ Прочее — через hachoir\n\n"
         "Плюс: MIME, размер, MD5/SHA1/SHA256.\n\n"
@@ -385,7 +495,10 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     kind = guess_kind(name, mime)
-    logger.info("user=%s file=%s kind=%s size=%s", user.id if user else "?", name, kind, len(raw))
+    logger.info(
+        "user=%s file=%s kind=%s size=%s",
+        user.id if user else "?", name, kind, len(raw)
+    )
 
     lines: list[str] = []
     basic_info(name, raw, mime, lines)
